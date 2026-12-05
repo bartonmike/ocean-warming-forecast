@@ -1,0 +1,593 @@
+---
+title: "ST566 Final Project, Group 3"
+subtitle: "Predicting Ocean Warming Through Time Series Forecasting"
+author: Paul Anderson, Mike Barton, Charles Ou-Yang
+date: "2026-03-13"
+format:
+  pdf:
+    number-sections: true
+    fig-pos: "H"
+    fig-align: center
+    tbl-cap-location: top
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+# Introduction
+
+The global ocean plays a crucial role in Earth’s climate system, and long-term records of sea surface temperature provide valuable insight into changes in global climate over time. In this project, we analyze the global mean ocean temperature anomaly series from 1850 to 2023, using data compiled by the National Oceanic and Atmospheric Administration (NOAA) (1). The dataset represents annual deviations in sea surface temperature relative to the 1991–2020 average across the permanently ice-free global ocean, providing more than 170 years of observations suitable for time series analysis.
+
+The study proceeds in two stages using classical statistical modeling techniques. In the first stage, we explore the structure of the series by examining variance stability and considering potential transformations, which leads us to focus on the period from 1950 to 2023. We then remove the linear trend and use the autocorrelation function (ACF) and partial autocorrelation function (PACF) of the remaining series to guide the choice of an appropriate model (2), arriving at a linear trend with MA(1) errors. In the second stage, we extend the forecasting analysis by applying two widely used methods, ARIMA modeling and Holt’s linear exponential smoothing, to compare how different forecasting frameworks capture persistence, trend, and uncertainty in the ocean temperature anomaly series (3, 5). Each model is fit to data from 1950 to 2013 and used to forecast 2014–2023, so that its forecasts can be checked against observed values, and then refit to the full series to forecast the next ten years. Together, these approaches demonstrate how classical time series tools can be applied to study and forecast long-term climatological data.
+
+```{r}
+#| label: setup
+#| include: false
+
+# Install the packages
+#install.packages(tidyplot)
+#install.packages(tidyverse)
+#install.packages(TSA)
+#install.packages(forecast)
+#install.packages(astsa)
+#install.packages(MASS)
+#install.packages(knitr)
+#install.packages(kableExtra)
+
+# Load the libraries
+#library(tidyplot)
+library(tidyverse)
+library(TSA)
+library(forecast)
+library(astsa)
+library(MASS)
+library(knitr)       # kable() tables
+library(kableExtra)  # table styling for PDF
+
+# Some common variables
+forecast_ahead  = 10
+starting_period = 1950
+train_end       = 2013
+test_start      = 2014
+ylim_filtered   = c(-0.6, 1.4)
+ylab_anom       = expression("Temperature anomaly (" * degree * "C)")
+
+# Observed values after the end of the dataset (2024 onward), used only as a visual
+# check on the final forecasts. These MUST be ocean-only anomalies on the same
+# 1991–2020 baseline as gtemp_ocean. The values used in the earlier draft
+# (0.88, 1.20, 1.26, 1.11) gave 0.88 for 2023, but gtemp_ocean has 0.78 for 2023,
+# so they came from a different series/baseline and have been removed.
+# Example once verified:  recent_obs <- ts(c(value_2024, value_2025), start = 2024)
+recent_obs <- NULL
+```
+
+# Models and Methods
+
+## Data
+The gtemp_ocean dataset (1850–2023) from the NOAA National Centers for Environmental Information (provided via the astsa library in R) provides a time series of annual global open-ocean sea surface temperature anomalies in degrees Celsius ($^\circ$C). Each value represents the deviation of the observed global average sea surface temperature for a given year ($T_{observed}$) from a reference climatological average ($T_{reference}$) over the baseline period 1991–2020. Temperature anomalies are calculated as:
+$$
+\text{Temperature Anomaly} = T_{observed} - T_{reference}
+$$
+Positive values indicate years warmer than the baseline, while negative values indicate cooler years. The dataset contains 174 observations corresponding to each year from 1850 to 2023 and is commonly used for climate trend analysis, time series modeling, and studies of long-term ocean warming. Because the data are annual, the series has no seasonal cycle; the year-to-year variability associated with El Niño and La Niña events is irregular rather than periodic.
+
+## Exploratory Analysis and Choice of Time Window
+
+```{r}
+#| label: load-data
+data("gtemp_ocean")
+ocean_full <- gtemp_ocean
+
+# Box-Cox optimal lambda for the full series (reported in the text below)
+bc_shift  <- abs(min(ocean_full)) + 0.01
+bc_lambda <- MASS::boxcox(lm(ocean_full + bc_shift ~ 1),
+                          lambda = seq(-2, 2, 0.01), plotit = FALSE)
+bc_lambda <- bc_lambda$x[which.max(bc_lambda$y)]
+```
+
+Visual inspection of the raw time series plot (@fig-full-series) suggests that the variance is relatively stable across the full sample with a period of unequal variance between 1900-1950. To evaluate this further, several variance-stabilizing transformations were tested (@fig-transform), including a shifted log transformation, a signed log transformation, and a Box–Cox transformation with an estimated optimal parameter of $\lambda \approx$ 0.62. However, none of these transformations produced a meaningful improvement in variance stability.
+
+```{r}
+#| label: fig-full-series
+#| fig-cap: "Annual global ocean temperature anomalies, 1850--2023, relative to the 1991--2020 average. Shading marks the periods used in this study: the training period (1950--2013) and the test period (2014--2023)."
+#| fig-height: 3.6
+#| fig-width: 7
+par(mar = c(4, 4, 1, 1))
+plot(ocean_full, xlab = "Year", ylab = ylab_anom, type = "n")
+rect(starting_period, -2, train_end + 0.5, 2, col = "gray92", border = NA)
+rect(test_start - 0.5, -2, 2023.5, 2, col = "lightgoldenrod1", border = NA)
+lines(ocean_full, lwd = 1.5)
+abline(v = starting_period, lty = 2, col = "gray40")
+legend("topleft", c("Observed", "Training (1950-2013)", "Test (2014-2023)"),
+       lty = c(1, NA, NA), pch = c(NA, 15, 15), pt.cex = 2,
+       col = c("black", "gray80", "lightgoldenrod1"), bty = "n")
+```
+
+```{r}
+#| label: fig-transform
+#| fig-cap: "Original series (1850--2023) and three variance-stabilizing transformations. None noticeably stabilizes the variance."
+#| fig-height: 5
+#| fig-width: 7
+par(mfrow = c(2, 2), mar = c(4, 4, 2, 1))
+ocean <- ocean_full
+plot(ocean, main = "Original Series", xlab = "Year", ylab = ylab_anom)
+
+# log transform exploration
+# ocean_log <- log(ocean) --- investigation showed 85 neg and 0 values ---
+# start(ocean)
+# end(ocean)
+# frequency(ocean)
+# summary (ocean)
+# sum(ocean < 0)
+
+# we perform a shift and log transform
+shift <- abs(min(ocean, na.rm = TRUE)) + 1  # 0.5 + 1 = 1.5
+ocean_log <- log(ocean + shift)
+
+# log transform plot
+plot(ocean_log, main = "Log Transformed Series", xlab = "Year", ylab = "log(anomaly + shift)")
+
+# we perform a signed log transform
+ocean_log_signed <- sign(ocean) * log(abs(ocean) + 1)
+
+# signed log plot
+plot(ocean_log_signed, main = "Sign Log Transformed Series", xlab = "Year", ylab = "signed log")
+
+# box cox optimal lambda
+shift <- abs(min(ocean, na.rm = TRUE)) + 0.01  # minimal shift
+ocean_shifted <- ocean + shift
+bc <- boxcox(lm(ocean_shifted ~ 1), lambda = seq(-2, 2, 0.01), plotit = FALSE)
+lambda <- bc$x[which.max(bc$y)]
+
+# box cox transform
+if(lambda == 0){
+  ocean_bc <- log(ocean_shifted)
+} else {
+  ocean_bc <- (ocean_shifted^lambda - 1) / lambda
+}
+
+# back to time series
+ocean_bc_ts <- ts(ocean_bc, start = start(ocean), frequency = frequency(ocean))
+
+# box cox transformed series
+plot(ocean_bc_ts, main = bquote("Box-Cox Transformed Series (" * lambda == .(round(lambda, 2)) * ")"),
+     xlab = "Year", ylab = "Box-Cox value")
+```
+
+```{r}
+#| label: period-stats
+# compare variability before and after 1950
+periods <- list("1850--1899" = c(1850, 1899), "1900--1949" = c(1900, 1949),
+                "1950--2023" = c(1950, 2023))
+period_tab <- t(sapply(periods, function(p) {
+  w <- window(ocean_full, start = p[1], end = p[2])
+  c("Mean anomaly" = mean(w),
+    "SD of year-to-year change" = sd(diff(w)),
+    "SD around linear trend" = sd(residuals(lm(w ~ time(w)))),
+    "Trend (deg C per decade)" = 10 * coef(lm(w ~ time(w)))[[2]])
+}))
+sd_pre  <- period_tab["1900--1949", "SD around linear trend"]
+sd_post <- period_tab["1950--2023", "SD around linear trend"]
+```
+
+This may be due to a structural feature in the early portion of the series, where the data between approximately 1900 and 1950 exhibit large fluctuations that resemble a transient shock or regime difference rather than a simple variance scaling issue. @tbl-periods quantifies this: around a linear trend, the 1900–1949 series varies with a standard deviation of 0.151 $^\circ$C, compared with 0.106 $^\circ$C after 1950. Given this, two possible approaches were considered: (1) explicitly modeling the early-period dynamics using a polynomial trend or structural component, or (2) restricting the analysis to the period from 1950 to 2023, where the series appears more stable and homogeneous. We adopted the second approach for all three models, for four reasons:
+
+1. **Data quality.** Before 1950, sea surface temperatures were measured mostly from ships, with sparse coverage of large parts of the ocean, and measurement practice changed substantially around World War II (from canvas and wooden buckets to engine-intake measurements). These changes introduce known artifacts into the global record in the 1940s (6). Data after 1950 come from more consistent measurement methods with much better spatial coverage.
+2. **Homogeneity.** As @tbl-periods shows, the post-1950 series has smaller and more stable variability around its trend, so a single time series model is more plausible for that period, and no variance-stabilizing transformation is needed.
+3. **Relevance to forecasting.** The post-1950 period captures the modern, sustained warming trend, which is the behavior we want to project forward. A model fit to the full series would also have to explain the early-century fluctuations, which have little bearing on the next ten years.
+4. **Consistency.** Using one window for every model, and splitting it identically into training (1950–2013) and test (2014–2023) periods, means that differences in forecast accuracy reflect the methods rather than the data they were given.
+
+```{r}
+#| label: tbl-periods
+#| tbl-cap: "Summary of the ocean anomaly series by period. Variability around a linear trend is largest in 1900--1949 and smallest after 1950."
+kable(period_tab, digits = 3, booktabs = TRUE) |>
+  kable_styling(latex_options = c("hold_position"))
+```
+
+```{r}
+#| label: window-split
+# change the series window start from 1850 to 1950
+ocean <- window(gtemp_ocean, start = starting_period, end = 2023)
+
+# training and test sets (all models)
+train <- window(ocean, end = train_end)
+test  <- window(ocean, start = test_start)
+h_test <- length(test)   # 10 years
+```
+
+Within this period we observe a clear upward trend (@fig-trend). Because the data are annual, there is no seasonal component to remove; the remaining year-to-year variability is consistent with irregular climate variability such as El Niño and La Niña events.
+
+
+## Evaluation Design
+
+All three models are fit to the training period 1950–2013 (64 years) and used to forecast the ten test years 2014–2023 (10 years). The ten-year test length matches the ten-year horizon of our final forecasts, so each method is evaluated on the same task it is later asked to perform. Forecast accuracy is measured with the root mean squared error (RMSE), the mean absolute error (MAE) and the mean error (ME, observed minus forecast). We also report how many test years fall inside each model's 95% prediction interval, and the average width of that interval. After evaluation, each model is refit to the full 1950–2023 series to forecast 2024–2033.
+
+## Method 1: Linear Trend with MA(1) Errors
+
+We addressed the linear trend by fitting a linear trend to the training values and removing it.
+
+```{r}
+#| label: detrend
+# centered index to reduce correlation between intercept and slope
+t <- seq_along(train)
+t_centered <- t - mean(t)
+
+fit_trend <- lm(train ~ t_centered)
+trend_hat <- ts(fitted(fit_trend), start = start(train), frequency = frequency(train))
+
+# remove linear trend (annual data: there is no seasonal component to estimate)
+resid_hat <- ts(train - trend_hat, start = start(train), frequency = frequency(train))
+```
+
+To assess the stationarity of the residuals, we plotted the estimated trend and the residual series (@fig-trend).
+
+The residual series appears approximately stationary. After removing the trend, the residuals fluctuate around a constant mean of zero, exhibit roughly constant variance, and show no remaining long‑term patterns. The plot resembles random noise, indicating that the stationarity assumption is reasonable for subsequent ARMA modeling.
+
+```{r}
+#| label: fig-trend
+#| fig-cap: "Top: training data (1950--2013) with the fitted linear trend. Bottom: residuals after removing the trend."
+#| fig-height: 5
+#| fig-width: 7
+# plot layout
+op <- par(mfrow = c(2,1), mar = c(4,4,2,1))
+
+# plot the trend
+plot(train, main = "Ocean Values with Fitted Linear Trend",
+     ylab = ylab_anom, xlab = "Year", col = "gray30", lwd = 2)
+lines(trend_hat, col = "firebrick", lwd = 2)
+legend("topleft", c("Observed", "Linear trend"), col = c("gray30", "firebrick"),
+       lwd = 2, bty = "n")
+grid()
+
+# residuals
+plot(resid_hat, main = "Residuals After Removing Trend",
+     ylab = expression("Residual (" * degree * "C)"), xlab = "Year", col = "black", lwd = 1.5)
+abline(h = 0, col = "darkgray", lty = 2)
+grid()
+par(op)
+```
+
+```{r}
+#| label: acf-stats
+acf_vals  <- stats::acf(resid_hat, lag.max = 30, plot = FALSE)$acf[-1]  # drop lag 0
+acf_bound <- 1.96 / sqrt(length(resid_hat))
+```
+
+In further preparation for modeling, we generated ACF and PACF plots of the residuals (@fig-acf). The strongest correlation is at lag 1 (0.21), just inside the 95% bounds of $\pm$ 0.24, and the remaining lags mostly stay within the bounds. This points to weak short-term correlation, but the plots do not clearly favor one model. We therefore compared a few simple error models, each fit together with the linear trend, and chose between them by AIC (@tbl-m1).
+
+```{r}
+#| label: fig-acf
+#| fig-cap: "ACF and PACF of the detrended training series."
+#| fig-height: 3.2
+#| fig-width: 7
+# ACF/PACF of residuals
+par(mfrow = c(1,2), mar = c(4,4,2,1))
+acf(resid_hat,  lag.max = 30, main = "ACF: detrended series")
+pacf(resid_hat, lag.max = 30, main = "PACF: detrended series")
+```
+
+```{r}
+#| label: fit-m1
+# Candidate error structures for the linear trend, each fit jointly with the trend
+# as ARIMA(p,0,q) with drift. Estimating the trend and error terms together gives
+# prediction intervals that account for uncertainty in the trend.
+m1_orders <- list("White noise" = c(0,0,0), "AR(1)" = c(1,0,0), "MA(1)" = c(0,0,1),
+                  "ARMA(1,1)" = c(1,0,1), "AR(2)" = c(2,0,0))
+m1_cands <- lapply(m1_orders, function(od) Arima(train, order = od, include.drift = TRUE))
+
+m1_tab <- data.frame(
+  "Error model"       = names(m1_cands),
+  "AIC"               = sapply(m1_cands, function(m) m$aic),
+  "Ljung-Box p"       = sapply(m1_cands, function(m)
+    Box.test(residuals(m), lag = 10, type = "Ljung-Box",
+             fitdf = sum(!names(coef(m)) %in% c("intercept", "drift")))$p.value),
+  check.names = FALSE, row.names = NULL)
+
+# Selected model: lowest AIC
+m1_best <- names(m1_cands)[which.min(m1_tab$AIC)]
+fit.m1  <- m1_cands[[m1_best]]
+m1_order <- m1_orders[[m1_best]]
+
+# Two-step version of the selected model (detrend, then fit the errors) for comparison
+fit.ma1_2step <- arima(resid_hat, order = m1_order, method = "ML", include.mean = FALSE)
+```
+
+```{r}
+#| label: tbl-m1
+#| tbl-cap: "Candidate error structures for Method 1, each fit jointly with a linear trend to 1950--2013 (ARIMA($p$,0,$q$) with drift). All models are undifferenced, so their AIC values are directly comparable. The Ljung--Box test uses lag 10."
+kable(m1_tab, digits = 2, booktabs = TRUE) |>
+  kable_styling(latex_options = c("hold_position"))
+```
+
+The MA(1) model has the lowest AIC (@tbl-m1) and its residuals show no remaining autocorrelation, so we use a linear trend with MA(1) errors as Method 1. The ARMA(1,1) model we first considered fits slightly worse. All five models have similar AIC values, which suggests that the linear trend, rather than the choice of error model, drives the forecasts.
+
+## Method 2: ARIMA
+
+In continuing to explore different methods of data modelling and to test out other models for forecasting future temperature deviations, we explored the fit of different ARIMA models. Where Method 1 treats the warming trend as fixed, a differenced ARIMA model treats it as random: the series changes by a random amount each year around an average drift. We again used the 1950–2013 training data. Our candidate set includes our initial attempts at specifying a model by hand, and the model chosen by the automated `auto.arima()` procedure from the forecast package (5).
+
+```{r}
+#| label: fit-arima-candidates
+# Initial attempts (hand-specified), now fit to the training data
+fit.arima1 <- Arima(train, order = c(0, 1, 2),
+                    seasonal = list(order = c(2, 0, 2), period = 2))
+fit.arima2 <- Arima(train, order = c(2, 1, 0),
+                    seasonal = list(order = c(2, 0, 0), period = 5))
+fit.arima3 <- Arima(train, order = c(2,1,0), include.drift = TRUE)
+fit.arima4 <- Arima(train, order = c(1,1,0), include.drift = TRUE)
+fit.arima5 <- Arima(train, order = c(1,1,1), include.drift = TRUE)
+fit.arima6 <- Arima(train, order = c(1,1,2), include.drift = TRUE)
+fit.arima_011 <- Arima(train, order = c(0,1,1), include.drift = TRUE)
+
+# Automated selection (stepwise search, then an exhaustive search to confirm)
+fit.auto      <- auto.arima(train)
+fit.auto_full <- auto.arima(train, stepwise = FALSE, approximation = FALSE)
+
+candidates <- list(fit.arima1, fit.arima2, fit.arima3, fit.arima4,
+                   fit.arima5, fit.arima6, fit.arima_011, fit.auto)
+names(candidates) <- c("Initial 1", "Initial 2", "Initial 3", "Initial 4",
+                       "Initial 5", "Initial 6", "Initial 7", "auto.arima")
+
+# Diagnostics for each candidate
+# Ljung-Box lag: 10, the usual choice for non-seasonal data (min(10, n/5) with n = 64)
+lb_lag <- 10
+diag_row <- function(m) {
+  arma_terms <- sum(!names(coef(m)) %in% c("drift", "intercept"))
+  lb <- Box.test(residuals(m), lag = lb_lag, type = "Ljung-Box", fitdf = arma_terms)
+  # smallest modulus of the MA polynomial roots (non-seasonal and seasonal);
+  # a value of 1 means the MA part is non-invertible
+  theta <- m$model$theta
+  ma_root <- if (length(theta) && any(abs(theta) > 1e-8)) {
+    min(Mod(polyroot(c(1, theta[seq_len(max(which(abs(theta) > 1e-8)))]))))
+  } else NA
+  data.frame(Model = as.character(m),
+             Params = length(coef(m)),
+             AIC = m$aic, BIC = m$bic,
+             LB_p = lb$p.value,
+             MA_root = ma_root)
+}
+arima_tab <- do.call(rbind, lapply(candidates, diag_row))
+arima_tab$Valid <- with(arima_tab,
+                        LB_p > 0.05 & (is.na(MA_root) | MA_root > 1.01))
+
+# Best valid differenced model by AIC
+valid <- arima_tab[arima_tab$Valid, ]
+best_name <- rownames(valid)[which.min(valid$AIC)]
+fit.m2 <- candidates[[best_name]]
+best_alt <- rownames(valid)[order(valid$AIC)][2]
+```
+
+A model was considered valid if its residuals passed a Ljung–Box test at lag 10 ($p > 0.05$) and its MA part was invertible. Among the valid models, we chose the one with the lowest AIC. Because all candidates are differenced once, their AIC values can be compared directly. Method 1 is not differenced, so its AIC can’t be compared with these models; the methods are instead compared on the test period.
+
+## Method 3: Holt's Linear Trend
+
+```{r}
+#| label: fit-m3
+fit.m3 <- holt(train, h = h_test)
+holt_par <- fit.m3$model$par
+```
+
+For the third method, we use Holt’s linear exponential smoothing (3). It tracks the current level and slope of the series, updating both each year with smoothing parameters $\alpha$ (level) and $\beta$ (slope). Recent years get more weight than older ones, so unlike Method 1 the trend can adjust to recent behavior. We don’t use the seasonal Holt–Winters version (4), because the data are annual and have no seasonal pattern. The parameters were estimated from the training data.
+
+# Results
+
+## Method 1: Linear Trend with MA(1) Errors
+
+```{r}
+#| label: m1-diag
+lb_m1 <- Box.test(residuals(fit.m1), lag = lb_lag, type = "Ljung-Box", fitdf = 1)
+sw_m1 <- shapiro.test(residuals(fit.m1))
+```
+
+We evaluated the performance of the MA(1) model using residual ACF and PACF plots, alongside the Ljung–Box test (@fig-m1-diag). The residual plots reveal no discernible autocorrelation patterns, and the Ljung–Box test at lag 10 (the usual choice for non-seasonal data) yields a p-value of 0.521, confirming the absence of significant autocorrelation in the residuals. The QQ plot is close to linear. These results indicate that the MA(1) model successfully captures the dependencies within the data and provides a good fit.
+
+```{r}
+#| label: fig-m1-diag
+#| fig-cap: "Residual diagnostics for Method 1, the linear trend with MA(1) errors, fit to 1950--2013."
+#| fig-height: 5
+#| fig-width: 7
+# plots & tests
+op <- par(mfrow = c(2,2), mar = c(4,4,2,1))
+plot(residuals(fit.m1), main = "Residuals", ylab = expression("Residual (" * degree * "C)"), xlab = "Year")
+abline(h = 0, lty = 2, col = "gray50")
+acf(residuals(fit.m1), main = "ACF of residuals")
+pacf(residuals(fit.m1), main = "PACF of residuals")
+qqnorm(residuals(fit.m1)); qqline(residuals(fit.m1), col = 2)
+par(op)
+```
+
+```{r}
+#| label: holdout-forecasts
+fc.m1 <- forecast(fit.m1, h = h_test)
+fc.m2 <- forecast(fit.m2, h = h_test)
+fc.m3 <- fit.m3
+
+# helper: plot a holdout forecast against the observed test values
+plot_holdout <- function(fc, main) {
+  plot(fc, main = main, xlim = c(starting_period, 2023), ylim = ylim_filtered,
+       xlab = "Year", ylab = ylab_anom, fcol = "red", flwd = 2,
+       shadecols = c("lightsteelblue1", "lightsteelblue3"))
+  lines(test, col = "green3", lwd = 2)
+  abline(v = train_end + 0.5, lty = 3, col = "blue")
+  legend("topleft",
+         c("Training data", "Forecast", "80% interval", "95% interval", "Observed 2014-2023"),
+         col = c("black", "red", "lightsteelblue3", "lightsteelblue1", "green3"),
+         lwd = c(1, 2, 8, 8, 2), bty = "n", cex = 0.8)
+}
+
+cover <- function(fc) sum(test >= fc$lower[, "95%"] & test <= fc$upper[, "95%"])
+```
+
+We used the linear trend with MA(1) errors to forecast the ten test years 2014–2023 (@fig-m1-fc). The black line represents the training data, showing a gradual upward trend in ocean temperatures over time. From the forecast starting point, marked by the blue vertical dashed line, the red line continues this trend. The observed test values (green) run above the forecast for most of the test period, although 8 of the 10 years fall inside the 95% prediction interval.
+
+```{r}
+#| label: fig-m1-fc
+#| fig-cap: "Method 1 (linear trend with MA(1) errors): forecast of the 2014--2023 test period from the 1950--2013 training data, with 80% and 95% prediction intervals and the observed test values."
+#| fig-height: 3.8
+#| fig-width: 7
+par(mar = c(4, 4, 2, 1))
+plot_holdout(fc.m1, "Method 1: Linear Trend + MA(1)")
+```
+
+## Method 2: ARIMA
+
+```{r}
+#| label: tbl-arima
+#| tbl-cap: "Diagnostics for the candidate differenced ARIMA models fit to 1950--2013. A model is valid if its residuals pass the Ljung--Box test (LB p > 0.05) and its MA polynomial is invertible (minimum root modulus above 1.01)."
+arima_show <- arima_tab
+arima_show$Valid <- ifelse(arima_show$Valid, "Yes", "No")
+names(arima_show) <- c("Model", "Params", "AIC", "BIC", "LB p", "MA root", "Valid")
+kable(arima_show, digits = 3, booktabs = TRUE, row.names = TRUE) |>
+  kable_styling(latex_options = c("hold_position", "scale_down"))
+```
+
+```{r}
+#| label: m2-extra
+non_inv <- rownames(arima_tab)[!is.na(arima_tab$MA_root) & arima_tab$MA_root <= 1.01]
+lb_fail <- rownames(arima_tab)[arima_tab$LB_p <= 0.05]
+lb_m2 <- Box.test(residuals(fit.m2), lag = lb_lag, type = "Ljung-Box",
+                  fitdf = sum(!names(coef(fit.m2)) %in% c("drift", "intercept")))
+```
+
+@tbl-arima summarizes the candidates. The models with drift and an MA term (Initial 5, Initial 6, Initial 7) have the lowest AIC values, but they are not valid: their MA term ends up exactly cancelling the differencing, which turns them back into a fixed-trend model like Method 1. This is why `auto.arima()` rejects them, and it suggests the series is better described by a fixed trend than a random one. Initial 4 also fails the Ljung–Box test. Initial models 1 and 2 include seasonal terms with periods of 2 and 5 years, which make little sense for annual data.
+
+Among the valid models, `auto.arima()`'s choice, ARIMA(2,1,1), has the lowest AIC, so we use it as Method 2. The next best, ARIMA(2,1,0) with drift, is close behind (AIC 1.11 higher). The residuals of ARIMA(2,1,1) show no remaining autocorrelation (Ljung–Box $p =$ 0.188) and are close to normal (@fig-m2-diag).
+
+```{r}
+#| label: fig-m2-diag
+#| fig-cap: "Residual diagnostics for Method 2, ARIMA(2,1,1), fit to 1950--2013."
+#| fig-height: 5
+#| fig-width: 7
+res <- residuals(fit.m2)
+op <- par(mfrow = c(2,2), mar = c(4,4,2,1))
+plot(res, main = "Residuals", ylab = expression("Residual (" * degree * "C)"), xlab = "Year")
+abline(h = 0, lty = 2, col = "gray50")
+acf(res, lag.max = 30, main = "ACF of residuals")
+pacf(res, lag.max = 30, main = "PACF of residuals")
+qqnorm(res); qqline(res, col = 2)
+par(op)
+```
+
+Once we had verified that our ARIMA model adequately fit the data, we used it to forecast the test period (@fig-m2-fc). 6 of the 10 observed test values fall inside the 95% prediction interval.
+
+```{r}
+#| label: fig-m2-fc
+#| fig-cap: "Method 2 (ARIMA(2,1,1)): forecast of the 2014--2023 test period from the 1950--2013 training data, with 80% and 95% prediction intervals and the observed test values."
+#| fig-height: 3.8
+#| fig-width: 7
+par(mar = c(4, 4, 2, 1))
+plot_holdout(fc.m2, paste0("Method 2: ", as.character(fit.m2)))
+```
+
+## Method 3: Holt's Linear Trend
+
+```{r}
+#| label: m3-diag
+lb_m3 <- Box.test(residuals(fit.m3), lag = lb_lag, type = "Ljung-Box", fitdf = 2)
+```
+
+Holt's method estimates two smoothing parameters: $\hat\alpha =$ 0.218 for the level of the series and $\hat\beta =$ 0.0001 for its slope. The very small slope parameter means the model keeps an almost constant warming rate of about 0.0084 $^\circ$C per year, slightly lower than the 0.0096 $^\circ$C per year estimated in Method 1, while the level adjusts to recent observations. The residuals show no significant autocorrelation (Ljung–Box $p =$ 0.156).
+
+@fig-m3-fc shows the forecast for the test period, with the observed 2014–2023 values overlaid in green. Holt's method projects continued warming, but it starts from a lower level and rises more slowly than Method 1. This is because the relatively cool years of 2011–2013 pull down the level at the end of the training period. Even so, 8 of the 10 observed values fall within the 95% prediction interval, although most lie above the forecast line.
+
+```{r}
+#| label: fig-m3-fc
+#| fig-cap: "Method 3 (Holt's linear trend): forecast of the 2014--2023 test period from the 1950--2013 training data, with 80% and 95% prediction intervals and the observed test values."
+#| fig-height: 3.8
+#| fig-width: 7
+par(mar = c(4, 4, 2, 1))
+plot_holdout(fc.m3, "Method 3: Holt's Linear Trend")
+```
+
+## Comparison of Methods
+
+```{r}
+#| label: tbl-accuracy
+#| tbl-cap: "Forecast accuracy on the 2014--2023 test period (all models trained on 1950--2013). ME is observed minus forecast; a positive value means the model under-forecast."
+fc_list <- list(fc.m1, fc.m2, fc.m3)
+names(fc_list) <- c("Method 1: Trend + MA(1)",
+                    paste0("Method 2: ", as.character(fit.m2)),
+                    "Method 3: Holt")
+acc_tab <- t(sapply(fc_list, function(fc) {
+  a <- accuracy(fc, test)["Test set", c("RMSE", "MAE", "ME")]
+  c(a,
+    "In 95% PI (of 10)" = cover(fc),
+    "Avg 95% PI width" = mean(fc$upper[, "95%"] - fc$lower[, "95%"]))
+}))
+best_method <- rownames(acc_tab)[which.min(acc_tab[, "RMSE"])]
+bias_share  <- acc_tab[, "ME"]^2 / acc_tab[, "RMSE"]^2
+
+kable(acc_tab, digits = 3, booktabs = TRUE) |>
+  kable_styling(latex_options = c("hold_position", "scale_down"))
+```
+
+@tbl-accuracy compares the three methods on the test period. Method 1 (linear trend with MA(1) errors) has the lowest RMSE (0.150 $^\circ$C), followed by Holt's method (0.187) and the ARIMA model (0.253). All three models under-forecast the test period: the mean errors are all positive (0.113, 0.229 and 0.159 $^\circ$C), and bias accounts for 57–82% of each model's mean squared error. In other words, observed warming over 2014–2023 ran above what any of the methods projected from 1950–2013.
+
+```{r}
+#| label: final-fits
+# Refit each method to the full 1950–2023 series and forecast 2024–2033
+final.m1 <- Arima(ocean, order = m1_order, include.drift = TRUE)
+# same specification as selected on the training data, re-estimated on 1950–2023
+final.m2 <- Arima(ocean, order = arimaorder(fit.m2),
+                  include.drift = "drift" %in% names(coef(fit.m2)))
+final.m3 <- holt(ocean, h = forecast_ahead)
+
+final_fc <- list(forecast(final.m1, h = forecast_ahead),
+                 forecast(final.m2, h = forecast_ahead),
+                 final.m3)
+names(final_fc) <- c("Method 1: Trend + MA(1)",
+                     paste0("Method 2: ", as.character(final.m2)),
+                     "Method 3: Holt")
+fc_2033 <- sapply(final_fc, function(f) tail(f$mean, 1))
+```
+
+Finally, each method was refit to the full 1950–2023 series and used to forecast 2024–2033 (@fig-final). Each method keeps the specification chosen on the training data; only its coefficients are re-estimated, so the final forecasts come from the same models that were evaluated on the test period. As in the test period, the ARIMA(2,1,1) forecast (Method 2) levels off near recent values, while Methods 1 and 3 continue the upward trend. The point forecasts for 2033 are 0.78 $^\circ$C (Method 1), 0.70 $^\circ$C (Method 2) and 0.82 $^\circ$C (Method 3).
+
+```{r}
+#| label: fig-final
+#| fig-cap: "Ten-year forecasts (2024--2033) from each method, refit to the full 1950--2023 series, with 80% and 95% prediction intervals."
+#| fig-height: 3.4
+#| out-width: "100%"
+#| fig-width: 7
+par(mfrow = c(1, 3), mar = c(4, 4, 2, 0.5))
+for (i in seq_along(final_fc)) {
+  plot(final_fc[[i]], main = names(final_fc)[i], cex.main = 0.85,
+       xlim = c(1990, 2033), ylim = ylim_filtered,
+       xlab = "Year", ylab = ylab_anom, fcol = "red", flwd = 2,
+       shadecols = c("lightsteelblue1", "lightsteelblue3"))
+  if (!is.null(recent_obs)) lines(recent_obs, col = "green3", lwd = 2, type = "b", pch = 16)
+  if (i == 1) legend("topleft", c("Observed", "Forecast", "80% / 95% interval"),
+                     col = c("black", "red", "lightsteelblue3"), lwd = c(1, 2, 8),
+                     bty = "n", cex = 0.75)
+}
+```
+
+# Conclusion and Discussion
+
+After exploring the three forecasting methods, we compared them on the same ten-year test period, 2014–2023, using models trained only on 1950–2013. The linear trend with MA(1) errors (Method 1) gave the most accurate forecasts. Holt's method was less accurate, mainly because it started from a lower level at the end of 2013 and used a shallower slope. The ARIMA(2,1,1) model (Method 2) performed worst. It has no drift term so its forecasts level off instead of continuing the warming trend. All three models under-forecast the test period, the observed temperatures in 2014–2023 were higher than a continuation of the 1950–2013 trend implies, which suggests that warming accelerated over this period. A linear trend cannot capture such acceleration, so the ten-year forecasts for 2024–2033 (@fig-final) are likely to be conservative.
+
+Overall, Method 1 provides the most accurate and most interpretable forecasts of the three, and we recommend it for this series. There are two limitations worth noting. First, the evaluation rests on a single ten-year test period, so the results could be sensitive to a few unusual years, such as the El Niño years 2016 and 2023. Second, running `auto.arima()` on the complete 1950–2023 dataset selects a different model, ARIMA(0,1,1) with drift, from the ARIMA(2,1,1) selected on the training data. Because that model includes drift, its forecasts would continue the warming trend rather than level off. However, it was chosen using the test years, so it could not be evaluated fairly against the other methods. We kept ARIMA(2,1,1) so that all three methods were selected the same way, but the choice of ARIMA model clearly affects its long-term forecast.
+
+# Works Cited {.unnumbered}
+1. National Oceanic and Atmospheric Administration. (2024). Climate at a Glance: Global time series – Sea surface temperature anomalies. NOAA National Centers for Environmental Information.
+https://www.ncei.noaa.gov/access/monitoring/climate-at-a-glance/global/time-series/
+
+2. Box, G. E. P., Jenkins, G. M., Reinsel, G. C., & Ljung, G. M. (2015). Time series analysis: Forecasting and control (5th ed.). Wiley.
+
+3. Holt, C. C. (2004). Forecasting seasonals and trends by exponentially weighted moving averages. International Journal of Forecasting, 20(1), 5–10. (Original work published 1957)
+
+4. Winters, P. R. (1960). Forecasting sales by exponentially weighted moving averages. Management Science, 6(3), 324–342.
+
+5. Hyndman, R. J., & Athanasopoulos, G. (2018). Forecasting: Principles and practice (2nd ed.), Section 9.2, Regression with ARIMA errors in R. OTexts. https://otexts.com/fpp2/regarima.html
+
+6. Thompson, D. W. J., Kennedy, J. J., Wallace, J. M., & Jones, P. D. (2008). A large discontinuity in the mid-twentieth century in observed global-mean surface temperature. Nature, 453, 646–649.
+
+\newpage
+
+# Appendix: R Code {.unnumbered}
+
+```{r}
+#| label: appendix-code
+#| ref.label: !expr knitr::all_labels()
+#| echo: true
+#| eval: false
+```
